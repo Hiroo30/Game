@@ -1,0 +1,24 @@
+{
+  "name": "Papi Kos Simulator",
+  "short_name": "Papi Kos",
+  "description": "Simulasi manajemen kos Indonesia: bangun lantai, rekrut penghuni, buka Warung Kopdes, beli kavling, investasi, hingga Pulau Wisata.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#fdfaf3",
+  "theme_color": "#bfe7fb",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
