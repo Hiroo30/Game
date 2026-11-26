@@ -70,6 +70,23 @@ import { sfx } from '../audio/sfx.js';
 const SAVE_STORAGE_PREFIX = 'papikos_sim_save_v4_';
 const SAVE_SLOTS = ['autosave', 'slot-1', 'slot-2', 'slot-3'];
 
+function getSafeStorage() {
+  try {
+    const storage = globalThis.localStorage;
+    if (
+      storage &&
+      typeof storage.getItem === 'function' &&
+      typeof storage.setItem === 'function' &&
+      typeof storage.removeItem === 'function'
+    ) {
+      return storage;
+    }
+  } catch {
+    // localStorage unavailable or blocked (e.g. private mode)
+  }
+  return null;
+}
+
 const REAL_SEC_PER_GAME_HOUR = TIME_CONFIG.msPerGameHour / 1000;
 
 // ---------- Formatting Helpers ----------
@@ -1226,6 +1243,13 @@ export function createGameStore(options = {}) {
   let state = createInitialState(options.seed || 42);
   const listeners = new Set();
   const particleListeners = new Set();
+  const autoHydrate = Boolean(options.autoHydrate);
+  const autoPersist = Boolean(options.autoPersist);
+  let lastAutosaveWriteMs = 0;
+  let autosaveTimer = null;
+  let isHydrating = false;
+  let lastTickWallMs = 0;
+  let offlineTrack = null;
 
   let prngState = options.seed || Date.now() % 2147483647 || 1337;
   function rng() {
@@ -1238,9 +1262,49 @@ export function createGameStore(options = {}) {
     return `${prefix}_${state.nextId}`;
   }
 
-  function emit() {
+  function writeAutosaveNow() {
+    if (autosaveTimer !== null) {
+      clearTimeout(autosaveTimer);
+      autosaveTimer = null;
+    }
+    if (state.phase !== 'playing') return false;
+    const storage = getSafeStorage();
+    if (!storage) return false;
+    try {
+      const now = Date.now();
+      state.lastSavedAt = now;
+      lastAutosaveWriteMs = now;
+      storage.setItem(`${SAVE_STORAGE_PREFIX}autosave`, JSON.stringify(state));
+      return true;
+    } catch (err) {
+      console.error('Gagal menyimpan autosave:', err);
+      return false;
+    }
+  }
+
+  function scheduleAutosave(immediate = false) {
+    if (!autoPersist || isHydrating || state.phase !== 'playing') return;
+    if (!getSafeStorage()) return;
+    const now = Date.now();
+    if (immediate || now - lastAutosaveWriteMs >= 2000) {
+      writeAutosaveNow();
+      return;
+    }
+    if (autosaveTimer === null) {
+      autosaveTimer = setTimeout(() => {
+        autosaveTimer = null;
+        writeAutosaveNow();
+      }, 1200);
+      if (typeof autosaveTimer?.unref === 'function') {
+        autosaveTimer.unref();
+      }
+    }
+  }
+
+  function emit(persistNow = false) {
     state = { ...state };
     for (const fn of listeners) fn();
+    scheduleAutosave(persistNow);
   }
 
   function emitParticle(type, label, extra = {}) {
@@ -1606,6 +1670,7 @@ export function createGameStore(options = {}) {
           room.accrued = 0;
           state.cash += amt;
           state.monthLedger.rentIncome += amt;
+          if (offlineTrack) offlineTrack.rent += amt;
           total += amt;
           count += 1;
         }
@@ -1620,6 +1685,7 @@ export function createGameStore(options = {}) {
         lot.pendingIncome = 0;
         state.cash += amt;
         state.monthLedger.lotIncome += amt;
+        if (offlineTrack) offlineTrack.business += amt;
         total += amt;
         count += 1;
       }
@@ -1632,10 +1698,18 @@ export function createGameStore(options = {}) {
         total += amt;
         count += 1;
         state.cash += amt;
-        if (drop.source === 'rent') state.monthLedger.rentIncome += amt;
-        else if (drop.source === 'lot') state.monthLedger.lotIncome += amt;
-        else if (drop.source === 'warung') state.monthLedger.warungIncome += amt;
-        else state.monthLedger.otherIncome += amt;
+        if (drop.source === 'rent') {
+          state.monthLedger.rentIncome += amt;
+          if (offlineTrack) offlineTrack.rent += amt;
+        } else if (drop.source === 'lot') {
+          state.monthLedger.lotIncome += amt;
+          if (offlineTrack) offlineTrack.business += amt;
+        } else if (drop.source === 'warung') {
+          state.monthLedger.warungIncome += amt;
+          if (offlineTrack) offlineTrack.business += amt;
+        } else {
+          state.monthLedger.otherIncome += amt;
+        }
       }
       state.moneyDrops = [];
     }
@@ -1665,6 +1739,7 @@ export function createGameStore(options = {}) {
         if (autoCollectNow && !(room.tenant.arrears > 0)) {
           state.cash += dropAmt;
           state.monthLedger.rentIncome += dropAmt;
+          if (offlineTrack) offlineTrack.rent += dropAmt;
           updateStat('dropsCollected', 1);
         } else {
           room.accrued = (room.accrued || 0) + dropAmt;
@@ -1681,6 +1756,7 @@ export function createGameStore(options = {}) {
       if (autoCollectNow) {
         state.cash += dropAmt;
         state.monthLedger.lotIncome += dropAmt;
+        if (offlineTrack) offlineTrack.business += dropAmt;
         updateStat('dropsCollected', 1);
       } else {
         lot.accrued = (lot.accrued || 0) + dropAmt;
@@ -1749,6 +1825,7 @@ export function createGameStore(options = {}) {
     if (hourRevenue > 0) {
       state.cash += hourRevenue;
       state.monthLedger.warungIncome += hourRevenue;
+      if (offlineTrack) offlineTrack.business += hourRevenue;
     }
   }
 
@@ -2316,52 +2393,55 @@ export function createGameStore(options = {}) {
     addXp(25);
   }
 
-  function applyOfflineProgress(loadedState) {
-    const now = Date.now();
-    const last = Number(loadedState.lastSavedAt) || now;
+  function applyOfflineProgress(loadedState, { now = Date.now() } = {}) {
+    if (state.phase !== 'playing' || state.isBankrupt) return null;
+    const last = Number(loadedState?.lastSavedAt) || now;
     const elapsedMs = clamp(now - last, 0, TIME_CONFIG.offlineCapMs);
-    if (elapsedMs < 60_000) return null;
+    if (elapsedMs < 5_000) return null;
 
     // Tukang construction timers keep running in real time while offline!
+    const tukangBefore = (state.tukangQueue || []).length;
     const realSecOffline = elapsedMs / 1000;
     advanceTukangTimers(realSecOffline);
+    const tukangFinished = Math.max(0, tukangBefore - (state.tukangQueue || []).length);
 
-    const isJuragan = Boolean(loadedState.isJuragan || loadedState.isVip);
+    const isJuragan = Boolean(loadedState?.isJuragan || loadedState?.isVip);
     const slowdown = isJuragan ? TIME_CONFIG.offlineSlowdownJuragan : TIME_CONFIG.offlineSlowdown;
     const effectiveGameHours = Math.min(
       isJuragan ? 2 * TIME_CONFIG.daysPerMonth * TIME_CONFIG.hoursPerDay : 30 * 24,
       elapsedMs / (TIME_CONFIG.msPerGameHour * slowdown)
     );
-    if (effectiveGameHours < 0.5) {
-      return {
-        elapsedMinutes: Math.round(elapsedMs / 60_000),
-        gameHoursSimulated: 0,
-        rentDelta: 0,
-        businessDelta: 0,
-        cashDelta: 0,
-        notes: [],
-      };
-    }
 
     const cashBefore = state.cash;
-    const rentBefore = state.monthLedger?.rentIncome || 0;
-    const bizBefore = (state.monthLedger?.warungIncome || 0) + (state.monthLedger?.lotIncome || 0);
     const appBefore = (state.applicants || []).length;
-    const steps = Math.min(120, Math.max(1, Math.ceil(effectiveGameHours / 2)));
-    const perStep = effectiveGameHours / steps;
-    for (let i = 0; i < steps; i += 1) {
-      processHourlySimulation(perStep, 0);
+    const track = { rent: 0, business: 0 };
+    offlineTrack = track;
+    try {
+      if (effectiveGameHours > 0) {
+        const steps = Math.min(120, Math.max(1, Math.ceil(effectiveGameHours / 2)));
+        const perStep = effectiveGameHours / steps;
+        for (let i = 0; i < steps; i += 1) {
+          if (state.isBankrupt) break;
+          processHourlySimulation(perStep, 0);
+        }
+      }
+
+      // Auto-collect accumulated offline non-delinquent drops when away >= 1 real minute
+      if (elapsedMs >= 60_000) {
+        collectAllAccruedInternal({ silent: true });
+      }
+    } finally {
+      offlineTrack = null;
     }
 
-    // Auto-collect accumulated offline non-delinquent drops
-    collectAllAccruedInternal({ silent: true });
+    if (elapsedMs < 60_000) {
+      return null;
+    }
 
-    const rentDelta = Math.max(0, (state.monthLedger?.rentIncome || 0) - rentBefore);
-    const businessDelta = Math.max(
-      0,
-      (state.monthLedger?.warungIncome || 0) + (state.monthLedger?.lotIncome || 0) - bizBefore
-    );
     const notes = [];
+    if (tukangFinished > 0) {
+      notes.push(`${tukangFinished} proyek tukang selesai saat kamu offline`);
+    }
     const appAfter = (state.applicants || []).length;
     if (appAfter < appBefore) {
       notes.push(`${appBefore - appAfter} calon penghuni capek menunggu & pergi`);
@@ -2370,9 +2450,10 @@ export function createGameStore(options = {}) {
     return {
       elapsedMinutes: Math.round(elapsedMs / 60_000),
       gameHoursSimulated: Number(effectiveGameHours.toFixed(1)),
-      rentDelta,
-      businessDelta,
+      rentDelta: track.rent,
+      businessDelta: track.business,
       cashDelta: state.cash - cashBefore,
+      tukangFinished,
       notes,
     };
   }
@@ -2458,9 +2539,10 @@ export function createGameStore(options = {}) {
       state.ownerName = cleanOwner.slice(0, 24);
       state.phase = 'playing';
       state.lastSavedAt = Date.now();
+      lastTickWallMs = state.lastSavedAt;
       sfx.play('good');
       addToast(`Selamat datang di ${state.kosName}, ${state.ownerName}!`, 'good');
-      emit();
+      emit(true);
     },
 
     renameKos(kosName, ownerName) {
@@ -2489,6 +2571,12 @@ export function createGameStore(options = {}) {
     // --- Simulation Tick ---
     tick(dtSec) {
       if (state.phase !== 'playing' || state.speed <= 0 || state.isBankrupt) return;
+      const now = Date.now();
+      if (lastTickWallMs > 0 && now - lastTickWallMs >= 15_000) {
+        store.syncOfflineCatchup(now);
+        return;
+      }
+      lastTickWallMs = now;
       const clampedDt = clamp(Number(dtSec) || 0, 0, 2.0);
       if (clampedDt <= 0) return;
       const deltaGameHours = ((clampedDt * 1000) / TIME_CONFIG.msPerGameHour) * state.speed;
@@ -5016,8 +5104,12 @@ export function createGameStore(options = {}) {
     setSpeed(speed) {
       const allowed = [0, 1, 2, 3, 5, 10];
       state.speed = allowed.includes(Number(speed)) ? Number(speed) : 1;
+      lastTickWallMs = Date.now();
+      if (state.phase === 'playing') {
+        state.lastSavedAt = lastTickWallMs;
+      }
       sfx.play('click');
-      emit();
+      emit(true);
     },
 
     toggleVisualHD() {
@@ -5293,10 +5385,12 @@ export function createGameStore(options = {}) {
           isVip: Boolean(parsed.isJuragan || parsed.isVip),
           isJuragan: Boolean(parsed.isJuragan || parsed.isVip),
         };
-        const report = applyOfflineProgress({ ...state, lastSavedAt: parsed.lastSavedAt });
+        const now = Date.now();
+        const report = applyOfflineProgress({ ...state, lastSavedAt: parsed.lastSavedAt }, { now });
         state.lastOfflineReport = report;
-        state.lastSavedAt = Date.now();
-        emit();
+        state.lastSavedAt = now;
+        lastTickWallMs = now;
+        emit(true);
         return { ok: true, offlineReport: report };
       } catch (err) {
         console.error('Gagal memuat save JSON:', err);
@@ -5304,13 +5398,57 @@ export function createGameStore(options = {}) {
       }
     },
 
+    flushAutosave() {
+      if (state.phase !== 'playing') return { ok: false };
+      lastTickWallMs = Date.now();
+      const saved = writeAutosaveNow();
+      return { ok: saved };
+    },
+
+    syncOfflineCatchup(nowMs = Date.now()) {
+      if (state.phase !== 'playing' || state.isBankrupt || state.speed <= 0) {
+        lastTickWallMs = nowMs;
+        return null;
+      }
+      const referenceTs = Math.max(Number(state.lastSavedAt) || 0, lastTickWallMs || 0);
+      if (referenceTs <= 0 || nowMs - referenceTs < 5_000) {
+        lastTickWallMs = nowMs;
+        return null;
+      }
+      const report = applyOfflineProgress({ ...state, lastSavedAt: referenceTs }, { now: nowMs });
+      state.lastSavedAt = nowMs;
+      lastTickWallMs = nowMs;
+      if (report) {
+        if (state.lastOfflineReport) {
+          const prev = state.lastOfflineReport;
+          state.lastOfflineReport = {
+            elapsedMinutes: (prev.elapsedMinutes || 0) + (report.elapsedMinutes || 0),
+            gameHoursSimulated: Number(((prev.gameHoursSimulated || 0) + (report.gameHoursSimulated || 0)).toFixed(1)),
+            rentDelta: (prev.rentDelta || 0) + (report.rentDelta || 0),
+            businessDelta: (prev.businessDelta || 0) + (report.businessDelta || 0),
+            cashDelta: (prev.cashDelta || 0) + (report.cashDelta || 0),
+            tukangFinished: (prev.tukangFinished || 0) + (report.tukangFinished || 0),
+            notes: [...(prev.notes || []), ...(report.notes || [])],
+          };
+        } else {
+          state.lastOfflineReport = report;
+        }
+      }
+      emit(true);
+      return report;
+    },
+
     saveToSlot(slotId = 'slot-1', { silent = false } = {}) {
-      if (typeof globalThis.localStorage === 'undefined') {
+      const storage = getSafeStorage();
+      if (!storage) {
         return { ok: false, reason: 'localStorage tidak tersedia.' };
       }
       try {
         const json = store.exportSaveJson();
-        globalThis.localStorage.setItem(`${SAVE_STORAGE_PREFIX}${slotId}`, json);
+        storage.setItem(`${SAVE_STORAGE_PREFIX}${slotId}`, json);
+        if (slotId === 'autosave') {
+          lastAutosaveWriteMs = state.lastSavedAt;
+        }
         if (!silent) {
           sfx.play('good');
           addToast(`Permainan disimpan ke ${slotId}!`, 'good');
@@ -5324,25 +5462,27 @@ export function createGameStore(options = {}) {
     },
 
     loadFromSlot(slotId = 'slot-1') {
-      if (typeof globalThis.localStorage === 'undefined') {
+      const storage = getSafeStorage();
+      if (!storage) {
         return { ok: false, reason: 'localStorage tidak tersedia.' };
       }
-      const raw = globalThis.localStorage.getItem(`${SAVE_STORAGE_PREFIX}${slotId}`);
+      const raw = storage.getItem(`${SAVE_STORAGE_PREFIX}${slotId}`);
       if (!raw) return { ok: false, reason: `Slot ${slotId} masih kosong.` };
       const res = store.importSaveJson(raw);
       if (res.ok) {
         addToast(`Save dari ${slotId} berhasil dimuat!`, 'good');
-        emit();
+        emit(true);
       }
       return res;
     },
 
     listSaveSlots() {
+      const storage = getSafeStorage();
       return SAVE_SLOTS.map((slotId) => {
-        if (typeof globalThis.localStorage === 'undefined') {
+        if (!storage) {
           return { slotId, empty: true };
         }
-        const raw = globalThis.localStorage.getItem(`${SAVE_STORAGE_PREFIX}${slotId}`);
+        const raw = storage.getItem(`${SAVE_STORAGE_PREFIX}${slotId}`);
         if (!raw) return { slotId, empty: true };
         try {
           const parsed = JSON.parse(raw);
@@ -5365,26 +5505,63 @@ export function createGameStore(options = {}) {
 
     dismissMonthlyReport() {
       state.lastMonthlyReport = null;
-      emit();
+      emit(true);
     },
 
     dismissOfflineReport() {
       state.lastOfflineReport = null;
-      emit();
+      emit(true);
     },
 
     resetGame() {
+      if (autosaveTimer !== null) {
+        clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+      }
+      const storage = getSafeStorage();
+      if (storage) {
+        try {
+          storage.removeItem(`${SAVE_STORAGE_PREFIX}autosave`);
+        } catch {
+          // ignore storage errors on reset
+        }
+      }
+      lastTickWallMs = 0;
+      lastAutosaveWriteMs = 0;
       state = createInitialState(42);
       emit();
     },
   };
+
+  if (autoHydrate) {
+    const storage = getSafeStorage();
+    if (storage) {
+      try {
+        const rawAuto = storage.getItem(`${SAVE_STORAGE_PREFIX}autosave`);
+        if (rawAuto) {
+          const parsedPreview = JSON.parse(rawAuto);
+          if (parsedPreview && parsedPreview.phase === 'playing') {
+            isHydrating = true;
+            const res = store.importSaveJson(rawAuto);
+            isHydrating = false;
+            if (res.ok && autoPersist) {
+              writeAutosaveNow();
+            }
+          }
+        }
+      } catch (err) {
+        isHydrating = false;
+        console.error('Gagal memulihkan autosave:', err);
+      }
+    }
+  }
 
   return store;
 }
 
 const WALL_PAINTS_ARR = Object.values(WALL_PAINT_MAP);
 
-export const gameStore = createGameStore({ seed: 42 });
+export const gameStore = createGameStore({ seed: 42, autoHydrate: true, autoPersist: true });
 
 export function useGameStore(selector = (s) => s) {
   return useSyncExternalStore(

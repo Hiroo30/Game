@@ -1192,3 +1192,100 @@ test('1:1 UI, Dock-Sheet, Comic, Receipt & Custom Feature Preservation Invariant
   assert.ok(worldSrc.includes('isHiasOpen'), 'IsometricWorld must frame building above HiasKosSheet when isHiasOpen');
   assert.equal(worldSrc.includes('else if (f > 1 || isSelected'), false, 'Floor 1 empty rooms must always display KOSONG badge');
 });
+
+test('Auto-resume on browser reopen, offline progress across close/wake-up & reset clears autosave', () => {
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+
+  // 1. Starting a new kos with autoPersist immediately saves to autosave
+  const storeA = createGameStore({ seed: 1001, autoHydrate: true, autoPersist: true });
+  assert.equal(storeA.getState().phase, 'intro');
+  storeA.createNewKos('Kos AutoResume', 'Papi Eksa');
+  storeA.devAddCash(30_000_000);
+  storeA.openWarung();
+  storeA.restockProduct('indomie', 5);
+  assert.equal(storeA.acceptApplicant(storeA.getState().applicants[0].id, 'kos_utama', 'r_101').ok, true);
+  assert.equal(storeA.unlockRoom('kos_utama', 'r_104').ok, true);
+  assert.equal(storeA.saveToSlot('slot-1').ok, true);
+  assert.equal(storeA.flushAutosave().ok, true);
+
+  const autoKey = 'papikos_sim_save_v4_autosave';
+  assert.ok(mem.has(autoKey), 'Autosave key must exist immediately in localStorage');
+
+  // 2. Simulate closing browser for 2 real hours and reopening fresh store with autoHydrate
+  const savedBeforeClose = JSON.parse(mem.get(autoKey));
+  const cashBeforeClose = savedBeforeClose.cash;
+  savedBeforeClose.lastSavedAt = Date.now() - 2 * 60 * 60 * 1000;
+  mem.set(autoKey, JSON.stringify(savedBeforeClose));
+
+  const storeReopen = createGameStore({ seed: 1002, autoHydrate: true, autoPersist: true });
+  const reopened = storeReopen.getState();
+  assert.equal(reopened.phase, 'playing', 'Reopening browser must auto-resume directly into playing phase');
+  assert.equal(reopened.kosName, 'Kos AutoResume');
+  assert.equal(reopened.ownerName, 'Papi Eksa');
+  assert.equal(
+    reopened.properties.kos_utama.rooms.find((r) => r.code === '104').unlocked,
+    true,
+    'Queued Tukang project must complete while browser was closed'
+  );
+  assert.ok(reopened.lastOfflineReport, 'Offline report modal must be populated after 2h close');
+  assert.ok(reopened.lastOfflineReport.gameHoursSimulated >= 100, '2h close should simulate ~120 game hours');
+  assert.ok(reopened.lastOfflineReport.rentDelta > 0, 'Offline rent earnings must be tracked accurately');
+  assert.ok(reopened.lastOfflineReport.businessDelta > 0, 'Offline warung/business earnings must be tracked accurately');
+  assert.ok(
+    reopened.lastOfflineReport.notes.some((n) => n.includes('proyek tukang selesai')),
+    'Offline report must mention completed Tukang projects'
+  );
+  assert.ok(reopened.cash > cashBeforeClose, 'Cash must grow from offline rent & warung earnings');
+
+  // Reopening immediately again must NOT double-grant offline earnings
+  const cashAfterFirstReopen = reopened.cash;
+  const storeImmediateReload = createGameStore({ seed: 1003, autoHydrate: true, autoPersist: true });
+  assert.equal(storeImmediateReload.getState().phase, 'playing');
+  assert.equal(storeImmediateReload.getState().lastOfflineReport, null);
+  assert.equal(storeImmediateReload.getState().cash, cashAfterFirstReopen);
+
+  // 3. Background sleep wake-up via syncOfflineCatchup (short 30s vs 1h vs paused)
+  assert.equal(storeImmediateReload.unlockRoom('kos_utama', 'r_105').ok, true);
+  assert.equal(storeImmediateReload.flushAutosave().ok, true);
+  const baseNow = storeImmediateReload.getState().lastSavedAt;
+
+  // 30s away: advances Tukang by 30s silently without offline modal spam
+  const shortRep = storeImmediateReload.syncOfflineCatchup(baseNow + 30_000);
+  assert.equal(shortRep, null);
+  assert.ok(
+    storeImmediateReload.getState().tukangQueue[0].remainingSec <= 31,
+    '30s background gap must advance real-time Tukang timer'
+  );
+
+  // Paused (speed = 0): syncOfflineCatchup must NOT fast-forward time
+  storeImmediateReload.setSpeed(0);
+  const hoursBeforePause = storeImmediateReload.getState().totalGameHours;
+  const pausedRep = storeImmediateReload.syncOfflineCatchup(Date.now() + 60 * 60 * 1000);
+  assert.equal(pausedRep, null);
+  assert.equal(storeImmediateReload.getState().totalGameHours, hoursBeforePause);
+
+  // Resume speed = 1 & wake up 1 real hour later -> Tukang completes + offline report appears
+  storeImmediateReload.setSpeed(1);
+  const wakeBase = storeImmediateReload.getState().lastSavedAt;
+  const cashBeforeSleep = storeImmediateReload.getState().cash;
+  const wakeRep = storeImmediateReload.syncOfflineCatchup(wakeBase + 60 * 60 * 1000);
+  assert.ok(wakeRep && wakeRep.gameHoursSimulated >= 50, '1h background sleep must grant offline progress');
+  assert.equal(
+    storeImmediateReload.getState().properties.kos_utama.rooms.find((r) => r.code === '105').unlocked,
+    true,
+    'Tukang task must finish during background sleep'
+  );
+  assert.ok(storeImmediateReload.getState().cash > cashBeforeSleep);
+
+  // 4. Explicit resetGame clears autosave while keeping manual slot-1 intact
+  storeImmediateReload.resetGame();
+  assert.equal(mem.has(autoKey), false, 'resetGame must remove autosave so player starts fresh');
+  assert.ok(mem.has('papikos_sim_save_v4_slot-1'), 'Manual save slots must survive resetGame');
+  const storeFresh = createGameStore({ seed: 1004, autoHydrate: true, autoPersist: true });
+  assert.equal(storeFresh.getState().phase, 'intro');
+});

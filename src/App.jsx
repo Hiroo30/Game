@@ -132,10 +132,11 @@ function PapiKosAppContent() {
     return () => clearInterval(id);
   }, [hasToasts]);
 
-  // 1. Main simulation ticker (4 ticks/sec)
+  // 1. Main simulation ticker (4 ticks/sec) - paused while tab is hidden so offline catchup tracks exact wall time
   useEffect(() => {
     if (phase !== 'playing' || speed === 0) return undefined;
     const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       gameStore.tick(0.25);
     }, 250);
     return () => clearInterval(id);
@@ -146,19 +147,60 @@ function PapiKosAppContent() {
     bgm.setTheme(isNight ? 'night' : 'day');
   }, [isNight]);
 
-  // 3. Periodic silent autosave every 45 seconds
+  // 3. Lifecycle autosave flush (close/hide/background) & offline wake-up catchup
   useEffect(() => {
     if (phase !== 'playing') return undefined;
+
+    const handleFlush = () => {
+      gameStore.flushAutosave();
+    };
+
+    const handleResume = () => {
+      gameStore.syncOfflineCatchup();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        gameStore.flushAutosave();
+      } else {
+        gameStore.syncOfflineCatchup();
+      }
+    };
+
+    const handlePageShow = () => {
+      gameStore.syncOfflineCatchup();
+    };
+
+    window.addEventListener('pagehide', handleFlush);
+    window.addEventListener('beforeunload', handleFlush);
+    window.addEventListener('blur', handleFlush);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('pageshow', handlePageShow);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // Ensure current playing state is immediately persisted
+    gameStore.flushAutosave();
+
     const id = setInterval(() => {
-      gameStore.saveToSlot('autosave', { silent: true });
+      if (document.visibilityState === 'hidden') return;
+      gameStore.flushAutosave();
       localApiRequest('/api/game/sync', {
         body: {
           slotId: 'autosave',
           payload: gameStore.exportSaveJson(),
         },
       }).catch((err) => console.error('Autosave sync gagal:', err));
-    }, 45_000);
-    return () => clearInterval(id);
+    }, 30_000);
+
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('pagehide', handleFlush);
+      window.removeEventListener('beforeunload', handleFlush);
+      window.removeEventListener('blur', handleFlush);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('pageshow', handlePageShow);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [phase]);
 
   const handleOpenModal = useCallback((modalKey) => {
